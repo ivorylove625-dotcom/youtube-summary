@@ -20,6 +20,7 @@ button{cursor:pointer}button.primary{background:var(--acc);border-color:var(--ac
 button:disabled{opacity:.5;cursor:default}
 a{color:var(--acc)}
 .ts{font:13px Consolas,monospace;margin-left:6px;white-space:nowrap}
+.thumb{display:block;width:100%;max-width:320px;border-radius:8px;margin-bottom:10px}
 ul{margin:0;padding-left:22px}li{margin:4px 0}
 details summary{cursor:pointer}
 #status{margin-top:12px}#status.err{color:var(--acc)}
@@ -34,6 +35,7 @@ details summary{cursor:pointer}
   <form id="form" class="card">
     <div class="row">
       <input type="url" id="url" placeholder="https://www.youtube.com/watch?v=…" required>
+      <button type="button" id="clear">清除</button>
       <button class="primary" id="go">產生摘要</button>
     </div>
     <div class="row" style="margin-top:10px">
@@ -78,6 +80,8 @@ const store = {
 let current = null;
 
 function videoId(text){
+  // 欄位裡黏了兩個網址時不猜是哪一支
+  if ((text.match(/https?:\/\//g) || []).length > 1) return null;
   let u; try { u = new URL(text.trim()) } catch { return null }
   const host = u.hostname.replace(/^(www|m|music)\./, '');
   let id = null;
@@ -196,6 +200,9 @@ function render(entry){
   const {id, data:d} = entry;
   $('out').replaceChildren();
   const top = card(d.title);
+  const img = el('img', '', top);
+  img.className = 'thumb'; img.alt = '所貼網址的影片縮圖'; img.src = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
+  top.insertBefore(img, top.firstChild);
   el('p', d.overview, top);
   const src = el('div', '影片出處：', top); src.className = 'mute';
   const a = el('a', watchUrl(id), src); a.href = watchUrl(id); a.target = '_blank'; a.rel = 'noopener';
@@ -240,7 +247,7 @@ function status(msg, isError){
 $('form').onsubmit = async e => {
   e.preventDefault();
   const id = videoId($('url').value);
-  if (!id) return status('這不是可辨識的 YouTube 影片網址。', true);
+  if (!id) return status('無法辨識網址。請按「清除」後，只貼一個 YouTube 影片網址。', true);
   if (!$('key').value.trim()) { $('keybox').open = true; $('key').focus(); return status('請先貼上 Gemini API 金鑰。', true) }
   const start = Date.now();
   let note = '分析影片中';
@@ -270,6 +277,9 @@ $('download').onclick = () => {
   a.click();
   URL.revokeObjectURL(a.href);
 };
+// 點進欄位即全選，貼上新網址會取代舊的
+$('url').onfocus = () => setTimeout(() => $('url').select());
+$('clear').onclick = () => { $('url').value = ''; $('result').hidden = true; status(''); $('url').focus() };
 $('key').value = store.get('key', '');
 $('key').oninput = () => store.set('key', $('key').value.trim());
 $('forget').onclick = () => { $('key').value = ''; store.set('key', ''); status('金鑰已清除。') };
