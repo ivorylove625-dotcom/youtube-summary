@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>影片筆記 — YouTube 摘要</title>
+<style>
+:root{--bg:#f7f6f3;--card:#fff;--ink:#1d1d1f;--mute:#6b6b70;--line:#e3e1dc;--acc:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#161618;--card:#212124;--ink:#ececee;--mute:#a0a0a8;--line:#35353a;--acc:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 "Segoe UI","Microsoft JhengHei",sans-serif}
+main{max-width:820px;margin:0 auto;padding:32px 16px 80px}
+h1{margin:0 0 4px;font-size:26px}h2{font-size:18px;margin:0 0 10px}h3{font-size:16px;margin:16px 0 4px}
+.mute{color:var(--mute);font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-top:16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+input[type=url],input[type=password]{flex:1;min-width:220px}
+button{cursor:pointer}button.primary{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:700}
+button:disabled{opacity:.5;cursor:default}
+a{color:var(--acc)}
+.ts{font:13px Consolas,monospace;margin-left:6px;white-space:nowrap}
+ul{margin:0;padding-left:22px}li{margin:4px 0}
+details summary{cursor:pointer}
+#status{margin-top:12px}#status.err{color:var(--acc)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>影片筆記</h1>
+  <div class="mute">貼上 YouTube 網址，取得重點、筆記與出處。時間點可點選，直接跳到影片該處核對。</div>
+
+  <form id="form" class="card">
+    <div class="row">
+      <input type="url" id="url" placeholder="https://www.youtube.com/watch?v=…" required>
+      <button class="primary" id="go">產生摘要</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <select id="model" title="模型">
+        <option value="gemini-3.8-flash">Gemini 3.8 Flash（品質較好）</option>
+        <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
+        <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite（較快）</option>
+      </select>
+      <label class="mute"><input type="checkbox" id="low" checked> 低畫質分析（長片較省額度）</label>
+    </div>
+    <details id="keybox" style="margin-top:10px">
+      <summary class="mute">Gemini API 金鑰設定</summary>
+      <div class="row" style="margin-top:8px">
+        <input type="password" id="key" placeholder="貼上 API 金鑰" autocomplete="off">
+        <button type="button" id="forget">清除金鑰</button>
+      </div>
+      <div class="mute">到 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> 申請。金鑰只存在這個瀏覽器，僅傳送給 Google。</div>
+    </details>
+    <div id="status" class="mute" role="status"></div>
+  </form>
+
+  <div id="result" hidden>
+    <div class="row" style="margin-top:16px">
+      <button id="copy">複製 Markdown</button>
+      <button id="download">下載 .md</button>
+    </div>
+    <div id="out"></div>
+  </div>
+
+  <div class="card" id="histbox" hidden>
+    <h2>最近紀錄</h2>
+    <ul id="hist"></ul>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d){ try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)) } catch {} }
+};
+let current = null;
+
+function videoId(text){
+  let u; try { u = new URL(text.trim()) } catch { return null }
+  const host = u.hostname.replace(/^(www|m|music)\./, '');
+  let id = null;
+  if (host === 'youtu.be') id = u.pathname.split('/')[1];
+  else if (host === 'youtube.com') id = u.searchParams.get('v') || (u.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)/) || [])[1];
+  return /^[\w-]{11}$/.test(id || '') ? id : null;
+}
+const watchUrl = id => 'https://www.youtube.com/watch?v=' + id;
+function seconds(t){
+  if (!/^\d{1,3}(:\d{1,2}){1,2}$/.test(t || '')) return null;
+  return t.split(':').reduce((a, n) => a * 60 + Number(n), 0);
+}
+
+const S = {type:'STRING'};
+const arr = (props) => ({type:'ARRAY', items:{type:'OBJECT', properties:props, required:Object.keys(props)}});
+const SCHEMA = {type:'OBJECT', properties:{
+  title:S, overview:S,
+  keyPoints: arr({text:S, time:S}),
+  notes: arr({heading:S, items: arr({text:S, time:S})}),
+  references: arr({name:S, context:S, time:S})
+}, required:['title','overview','keyPoints','notes','references']};
+
+const PROMPT = `請完整觀看這支影片，用台灣慣用的繁體中文整理：
+- title：影片主題
+- overview：3 至 5 句的整體摘要
+- keyPoints：5 至 10 個最重要的重點
+- notes：依影片段落分節的詳細筆記，保留數字、例子、論證過程
+- references：影片中明確提到或畫面上出現的出處（書籍、論文、研究、法規、新聞、網站、人物引言），context 說明它被用來支持什麼
+time 一律填該內容在影片中開始的時間，格式 MM:SS 或 H:MM:SS。
+只寫影片裡確實有的內容。沒有提到任何出處時 references 回傳空陣列，不要自行補充或推測來源。專有名詞聽不確定時在後面標「（待確認）」。`;
+
+async function summarize(id, model){
+  const body = {
+    contents:[{parts:[{file_data:{file_uri:watchUrl(id)}}, {text:PROMPT}]}],
+    generationConfig:{responseMimeType:'application/json', responseSchema:SCHEMA}
+  };
+  if ($('low').checked) body.generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
+  let res;
+  try {
+    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
+      body:JSON.stringify(body)
+    });
+  } catch { throw new Error('連不上 Google，請檢查網路後再試。') }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const hint = {
+      400:'請求被拒絕（常見原因：金鑰錯誤，或影片過長）',
+      403:'金鑰沒有權限，或影片不是公開影片',
+      404:'找不到這個模型，請換一個模型',
+      429:'超過用量上限，請稍後再試或換較小的模型',
+      503:'模型目前忙碌，請稍後再試'
+    }[res.status] || '發生錯誤';
+    const err = new Error(`${hint}（${res.status}）${data.error?.message ? '：' + data.error.message : ''}`);
+    err.status = res.status;
+    throw err;
+  }
+  const c = data.candidates?.[0];
+  const text = (c?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+  if (c?.finishReason === 'MAX_TOKENS') throw new Error('影片內容太多，輸出被截斷。請改用較短的影片。');
+  try { return JSON.parse(text) }
+  catch { throw new Error('沒有取得可用的摘要（' + (c?.finishReason || data.promptFeedback?.blockReason || '回應格式不符') + '）。') }
+}
+
+// 忙碌時先原模型重試一次，仍不行就依序改用其他模型
+const RETRY_WAIT = 8000;
+async function summarizeWithFallback(id, onNote){
+  const chosen = $('model').value;
+  const others = [...$('model').options].map(o => o.value).filter(m => m !== chosen);
+  const queue = [chosen, chosen, ...others];
+  let firstError;
+  for (let i = 0; i < queue.length; i++) {
+    const model = queue[i];
+    try { return {data: await summarize(id, model), model} }
+    catch (err) {
+      firstError ??= err;
+      const busy = [429, 500, 503].includes(err.status);
+      // 備援模型不存在時跳過，不中斷
+      if (!busy && !(err.status === 404 && model !== chosen)) throw err;
+      const next = queue[i + 1];
+      if (!next) break;
+      onNote(next === model ? '模型忙碌，稍後自動重試' : `改用 ${next} 重試`);
+      await new Promise(r => setTimeout(r, RETRY_WAIT));
+      onNote(`以 ${next} 重新分析中`);
+    }
+  }
+  throw new Error('幾個模型目前都無法使用，請過幾分鐘再試。' + firstError.message);
+}
+
+function el(tag, text, parent){
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (parent) parent.append(e);
+  return e;
+}
+function stamp(parent, id, time){
+  const s = seconds(time);
+  if (s === null) return;
+  const a = el('a', time, parent);
+  a.className = 'ts'; a.href = `${watchUrl(id)}&t=${s}s`; a.target = '_blank'; a.rel = 'noopener';
+}
+function card(title){
+  const d = el('section', '', $('out')); d.className = 'card';
+  el('h2', title, d);
+  return d;
+}
+function list(parent, id, items, label){
+  const ul = el('ul', '', parent);
+  for (const it of items) { const li = el('li', label(it), ul); stamp(li, id, it.time) }
+}
+const refLabel = r => r.context ? `${r.name} — ${r.context}` : r.name;
+
+function render(entry){
+  current = entry;
+  const {id, data:d} = entry;
+  $('out').replaceChildren();
+  const top = card(d.title);
+  el('p', d.overview, top);
+  const src = el('div', '影片出處：', top); src.className = 'mute';
+  const a = el('a', watchUrl(id), src); a.href = watchUrl(id); a.target = '_blank'; a.rel = 'noopener';
+  list(card('重點'), id, d.keyPoints || [], p => p.text);
+  const notes = card('筆記');
+  for (const n of d.notes || []) { el('h3', n.heading, notes); list(notes, id, n.items || [], p => p.text) }
+  const refs = card('影片提及的出處');
+  if (d.references?.length) list(refs, id, d.references, refLabel);
+  else el('div', '影片中沒有辨識到明確的出處。', refs);
+  el('div', `以上由 AI 整理${entry.model ? '（' + entry.model + '）' : ''}，引用前請點時間點回影片核對。`, $('out')).className = 'mute';
+  $('result').hidden = false;
+}
+
+function markdown({id, data:d}){
+  const link = t => { const s = seconds(t); return s === null ? '' : ` ([${t}](${watchUrl(id)}&t=${s}s))` };
+  const out = [`# ${d.title}`, '', `影片出處：${watchUrl(id)}`, '', d.overview, '', '## 重點', ''];
+  for (const p of d.keyPoints || []) out.push(`- ${p.text}${link(p.time)}`);
+  out.push('', '## 筆記');
+  for (const n of d.notes || []) { out.push('', `### ${n.heading}`, ''); for (const p of n.items || []) out.push(`- ${p.text}${link(p.time)}`) }
+  out.push('', '## 影片提及的出處', '');
+  if (d.references?.length) for (const r of d.references) out.push(`- ${refLabel(r)}${link(r.time)}`);
+  else out.push('（無）');
+  return out.join('\n') + '\n';
+}
+
+function history(){
+  const h = store.get('history', []);
+  $('hist').replaceChildren();
+  for (const entry of h) {
+    const li = el('li', '', $('hist'));
+    const a = el('a', entry.data.title || entry.id, li);
+    a.href = '#'; a.onclick = e => { e.preventDefault(); render(entry); scrollTo(0, 0) };
+  }
+  $('histbox').hidden = !h.length;
+}
+
+function status(msg, isError){
+  $('status').textContent = msg;
+  $('status').className = isError ? 'err' : 'mute';
+}
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const id = videoId($('url').value);
+  if (!id) return status('這不是可辨識的 YouTube 影片網址。', true);
+  if (!$('key').value.trim()) { $('keybox').open = true; $('key').focus(); return status('請先貼上 Gemini API 金鑰。', true) }
+  const start = Date.now();
+  let note = '分析影片中';
+  const tick = () => status(`${note}…已 ${Math.round((Date.now() - start) / 1000)} 秒（長片可能需要數分鐘）`);
+  tick();
+  const timer = setInterval(tick, 1000);
+  $('go').disabled = true; $('result').hidden = true;
+  try {
+    const entry = {id, ...await summarizeWithFallback(id, n => { note = n; tick() })};
+    render(entry);
+    store.set('history', [entry, ...store.get('history', []).filter(x => x.id !== id)].slice(0, 20));
+    history();
+    status('完成。');
+  } catch (err) {
+    status(err.message, true);
+  } finally {
+    clearInterval(timer); $('go').disabled = false;
+  }
+};
+
+$('copy').onclick = () => navigator.clipboard.writeText(markdown(current))
+  .then(() => status('已複製。'), () => status('無法複製，請改用下載。', true));
+$('download').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([markdown(current)], {type:'text/markdown'}));
+  a.download = (current.data.title || current.id).replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) + '.md';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+$('key').value = store.get('key', '');
+$('key').oninput = () => store.set('key', $('key').value.trim());
+$('forget').onclick = () => { $('key').value = ''; store.set('key', ''); status('金鑰已清除。') };
+$('keybox').open = !$('key').value;
+history();
+</script>
+</body>
+</html>
